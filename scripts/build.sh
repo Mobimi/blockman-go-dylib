@@ -54,7 +54,6 @@ echo "== BlockmanMenu.dylib =="
   "$DOBBY_LIB" \
   -dynamiclib \
   -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
-  -framework Security \
   -Wl,-install_name,@rpath/BlockmanMenu.dylib \
   -o "$DIST/BlockmanMenu.dylib"
 

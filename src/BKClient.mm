@@ -2,8 +2,6 @@
 
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
-#import <Security/Security.h>
-#import <Security/SecTask.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
 #import <mach-o/dyld.h>
@@ -274,6 +272,30 @@ bool bk_hook(void *target, void *replacement, Fn *originalOut) {
   return true;
 }
 
+// A canary on our own dylib page distinguishes "no permission to write code"
+// from a relocation/trampoline problem on the game framework.
+__attribute__((noinline)) int bk_canary(int value) {
+  volatile int a = value;
+  volatile int b = a * 3;
+  volatile int c = b + 7;
+  volatile int d = c ^ 0x55;
+  volatile int e = d - a;
+  volatile int f = e + b;
+  volatile int g = f ^ c;
+  volatile int h = g + d;
+  return h;
+}
+
+__attribute__((noinline)) int bk_canary_replacement(int value) {
+  asm volatile("" : "+r"(value));
+  return value ^ 0x7ff;
+}
+
+__attribute__((noinline)) int bk_call_canary(int (*fn)(int), int value) {
+  asm volatile("" : "+r"(fn));
+  return fn(value);
+}
+
 void bk_applyJumpBoost(void *control, bool jumpResult) {
   if (!jumpResult || !control) return;
   if (!bk::Flag(bk::Feature::HighJump)) return;
@@ -447,24 +469,6 @@ void bk_setMessage(const char *text) {
   std::snprintf(bk::gStatusMessage, sizeof(bk::gStatusMessage), "%s", text);
 }
 
-int bk_hasEntitlement(NSString *name) {
-  SecTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
-  if (!task) return -1;
-  CFTypeRef value = SecTaskCopyValueForEntitlement(
-      task, (__bridge CFStringRef)name, nullptr);
-  int result = -1;
-  if (value) {
-    if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
-      result = CFBooleanGetValue(static_cast<CFBooleanRef>(value)) ? 1 : 0;
-    } else {
-      result = 0;
-    }
-    CFRelease(value);
-  }
-  CFRelease(task);
-  return result;
-}
-
 int bk_probeCodeWrite(uintptr_t address) {
   vm_size_t pageSize = 0;
   if (host_page_size(mach_host_self(), &pageSize) != KERN_SUCCESS ||
@@ -483,7 +487,7 @@ int bk_probeCodeWrite(uintptr_t address) {
 }
 
 void bk_setDiagnostics(const char *stage, int hookOk, int probeKr,
-                       int getTaskAllow, int dynamicCodesigning) {
+                       int canaryRc, int canaryCallOk) {
   NSString *osVersion =
       [[NSProcessInfo processInfo] operatingSystemVersionString];
   const char *os = osVersion ? osVersion.UTF8String : "?";
@@ -493,8 +497,8 @@ void bk_setDiagnostics(const char *stage, int hookOk, int probeKr,
       "Kết quả: %d/6 hook · %s\n"
       "iOS: %s\n"
       "vm_protect RW|COPY: %d (%s)\n"
-      "get-task-allow: %d · dynamic-codesigning: %d",
-      hookOk, stage, os, probeKr, reason, getTaskAllow, dynamicCodesigning);
+      "Dobby self-test: return=%d · hook_ok=%d",
+      hookOk, stage, os, probeKr, reason, canaryRc, canaryCallOk);
 }
 
 }  // namespace
@@ -505,14 +509,14 @@ extern "C" void BKClientInstall(void) {
   const uintptr_t base = bk_findNewKitImage();
   if (!base) {
     bk_setMessage("Không tìm thấy BlockModsGameNewKit");
-    bk_setDiagnostics("không tìm thấy framework", 0, -1, -1, -1);
+    bk_setDiagnostics("không tìm thấy framework", 0, -1, -1, 0);
     NSLog(@"[BlockmanMenu] BlockModsGameNewKit is not loaded");
     return;
   }
 
   if (!bk_uuidMatches(base)) {
     bk_setMessage("Chưa hỗ trợ bản game này (cần 3.34.1)");
-    bk_setDiagnostics("sai UUID framework", 0, -1, -1, -1);
+    bk_setDiagnostics("sai UUID framework", 0, -1, -1, 0);
     NSLog(@"[BlockmanMenu] BlockModsGameNewKit build mismatch; hooks skipped");
     return;
   }
@@ -525,9 +529,16 @@ extern "C" void BKClientInstall(void) {
       reinterpret_cast<SetReachFn>(base + kSetReachRVA);
 
   const int probeKr = bk_probeCodeWrite(base + kPlayerTickRVA);
-  const int getTaskAllow = bk_hasEntitlement(@"get-task-allow");
-  const int dynamicCodesigning =
-      bk_hasEntitlement(@"dynamic-codesigning");
+  void *canaryOrigin = nullptr;
+  const int canaryRc =
+      DobbyHook(reinterpret_cast<void *>(&bk_canary),
+                reinterpret_cast<void *>(&bk_canary_replacement),
+                &canaryOrigin);
+  const int canaryCallOk =
+      canaryRc == 0 &&
+              bk_call_canary(&bk_canary, 0x1234) == (0x1234 ^ 0x7ff)
+          ? 1
+          : 0;
 
   int ok = 0;
   const char *firstMissing = nullptr;
@@ -583,8 +594,8 @@ extern "C" void BKClientInstall(void) {
   } else {
     bk_setMessage("Không hook được engine game");
   }
-  bk_setDiagnostics(ready ? "sẵn sàng" : firstMissing ? "hook thất bại" : "hook thất bại",
-                    ok, probeKr, getTaskAllow, dynamicCodesigning);
+  bk_setDiagnostics(ready ? "sẵn sàng" : "hook thất bại", ok, probeKr,
+                    canaryRc, canaryCallOk);
 
   NSLog(@"[BlockmanMenu] hooks %d/%d, core=%@, message=%s", ok, kHookTotal,
         ready ? @"ready" : @"blocked", bk::gStatusMessage);
