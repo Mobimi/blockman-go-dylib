@@ -100,12 +100,15 @@ nhật lại RVA/UUID trong `src/BKClient.mm`, `scripts/verify_offsets.py` và `
 
 ## Trạng thái kiểm chứng
 
-- Test căn giữa/clamp/recenter: pass trên host.
-- Đối chiếu UUID + 8 RVA với binary game 3.34.1: pass.
-- Pipeline đóng gói IPA + verify load command: test với một dylib arm64 thay thế, pass.
-- Build `BlockmanMenu.dylib` arm64 + link UIKit/QuartzCore trên GitHub Actions: đang chờ lần
-  build đầu tiên; kết quả sẽ được cập nhật ở đây sau khi workflow chạy.
-- **Chưa test runtime trong game trên iPhone thật** trong phiên này. Cần test checklist bên dưới.
+- Test căn giữa/clamp/recenter: pass trên host và trong GitHub Actions.
+- Đối chiếu UUID + 8 RVA với binary game 3.34.1: pass (`scripts/verify_offsets.py`).
+- GitHub Actions (`build`, macOS 15 / Xcode 16.4): **success** — build Dobby + dylib, test,
+  upload artifact và cập nhật release `nightly`.
+- Dylib tải về từ release: Mach-O 64-bit arm64 `MH_DYLIB`, đã ad-hoc codesign, link UIKit /
+  Foundation / QuartzCore / CoreGraphics; `__init_offsets` có constructor `BKMenuEntry`.
+- Đóng gói IPA thật + `scripts/verify_ipa.py`: pass toàn bộ (dylib, load command, version, UUID).
+- **Chưa test runtime trong game trên iPhone thật** trong phiên này (không có quyền truy cập
+  thiết bị trong phiên). Cần test checklist bên dưới trước khi coi là hoàn thiện runtime.
 
 ### Checklist test trên máy thật
 
