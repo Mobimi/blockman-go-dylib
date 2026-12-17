@@ -46,6 +46,8 @@ struct Settings {
 struct RuntimeStatus {
   std::atomic<bool> versionOK{false};
   std::atomic<bool> coreReady{false};
+  std::atomic<bool> fallbackMode{false};
+  std::atomic<bool> fallbackPatched{false};
   std::atomic<int> hookCount{0};
   std::atomic<int> hookTotal{6};
 };
@@ -60,6 +62,8 @@ float Number(Value value);
 void SetNumber(Value value, float number);
 float DefaultNumber(Value value);
 bool FeatureNeedsHooks(Feature feature);
+bool FeatureAvailable(Feature feature);
+bool Ready();
 const char *StatusMessage();
 const char *Diagnostics();
 

@@ -966,13 +966,11 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
 }
 
 - (void)bk_syncControlsFromState {
-  const BOOL ready = bk::gStatus.coreReady.load(std::memory_order_relaxed);
-
   for (NSNumber *key in self.switchesByFeature) {
     UISwitch *toggle = self.switchesByFeature[key];
     const bk::Feature feature = static_cast<bk::Feature>(key.integerValue);
     toggle.on = bk::Flag(feature);
-    toggle.enabled = !bk::FeatureNeedsHooks(feature) || ready;
+    toggle.enabled = bk::FeatureAvailable(feature);
     toggle.alpha = toggle.enabled ? 1.0 : 0.45;
   }
 
@@ -981,7 +979,7 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
     const bk::Value value = static_cast<bk::Value>(key.integerValue);
     const bk::Feature feature = BKFeatureForValue(value);
     slider.value = bk::Number(value);
-    slider.enabled = ready && bk::Flag(feature);
+    slider.enabled = bk::FeatureAvailable(feature) && bk::Flag(feature);
     slider.alpha = slider.enabled ? 1.0 : 0.42;
     [self bk_updateValueLabelForValue:value];
   }
@@ -991,7 +989,9 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
 }
 
 - (void)bk_updateHeaderStatus {
-  const BOOL ready = bk::gStatus.coreReady.load(std::memory_order_relaxed);
+  const BOOL nativeReady =
+      bk::gStatus.coreReady.load(std::memory_order_relaxed);
+  const BOOL ready = bk::Ready();
   int activeCount = 0;
   for (int index = 0; index <= (int)bk::Feature::ShowFps; ++index) {
     if (bk::Flag(static_cast<bk::Feature>(index))) ++activeCount;
@@ -1005,10 +1005,15 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
   }
 
   if (activeCount > 0) {
-    self.headerStatusLabel.text =
-        [NSString stringWithFormat:@"Đang bật · %d", activeCount];
-    self.headerStatusLabel.textColor = BKAccent();
-    self.headerStatusDot.backgroundColor = BKAccent();
+    self.headerStatusLabel.text = nativeReady
+                                      ? [NSString stringWithFormat:@"Đang bật · %d", activeCount]
+                                      : [NSString stringWithFormat:@"Dự phòng · %d bật", activeCount];
+    self.headerStatusLabel.textColor = nativeReady ? BKAccent() : BKWarning();
+    self.headerStatusDot.backgroundColor = nativeReady ? BKAccent() : BKWarning();
+  } else if (!nativeReady) {
+    self.headerStatusLabel.text = @"Chế độ dự phòng";
+    self.headerStatusLabel.textColor = BKWarning();
+    self.headerStatusDot.backgroundColor = BKWarning();
   } else {
     self.headerStatusLabel.text = @"Sẵn sàng";
     self.headerStatusLabel.textColor = BKTextSecondary();
@@ -1017,8 +1022,11 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
 }
 
 - (void)bk_updateFooter {
-  const BOOL ready = bk::gStatus.coreReady.load(std::memory_order_relaxed);
-  if (!ready) {
+  const BOOL nativeReady =
+      bk::gStatus.coreReady.load(std::memory_order_relaxed);
+  const BOOL fallback =
+      bk::gStatus.fallbackMode.load(std::memory_order_relaxed);
+  if (!nativeReady && !fallback) {
     self.footerLabel.text = [NSString stringWithUTF8String:bk::StatusMessage()];
     self.footerLabel.textColor = BKWarning();
     return;
@@ -1026,16 +1034,18 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
 
   const int hooks = bk::gStatus.hookCount.load(std::memory_order_relaxed);
   const int total = bk::gStatus.hookTotal.load(std::memory_order_relaxed);
+  NSString *status =
+      nativeReady
+          ? [NSString stringWithFormat:@"%d/%d hook  ·  v3.34.1", hooks, total]
+          : [NSString stringWithFormat:@"Dự phòng  ·  %d/%d hook", hooks, total];
   if (bk::Flag(bk::Feature::ShowFps)) {
     self.footerLabel.text =
-        [NSString stringWithFormat:@"%d FPS  ·  %d/%d hook",
-                                   (int)std::lround(self.currentFps), hooks,
-                                   total];
+        [NSString stringWithFormat:@"%d FPS  ·  %@",
+                                   (int)std::lround(self.currentFps), status];
   } else {
-    self.footerLabel.text =
-        [NSString stringWithFormat:@"%d/%d hook  ·  v3.34.1", hooks, total];
+    self.footerLabel.text = status;
   }
-  self.footerLabel.textColor = BKTextSecondary();
+  self.footerLabel.textColor = nativeReady ? BKTextSecondary() : BKWarning();
 }
 
 - (void)bk_updateFpsLink {
@@ -1230,8 +1240,7 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
 - (void)bk_switchChanged:(UISwitch *)sender {
   const bk::Feature feature =
       static_cast<bk::Feature>(sender.tag - kBKFeatureTagBase);
-  if (bk::FeatureNeedsHooks(feature) &&
-      !bk::gStatus.coreReady.load(std::memory_order_relaxed)) {
+  if (!bk::FeatureAvailable(feature)) {
     sender.on = NO;
     return;
   }

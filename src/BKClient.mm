@@ -11,6 +11,7 @@
 #include <atomic>
 #include <cmath>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 
@@ -153,6 +154,27 @@ bool FeatureNeedsHooks(Feature feature) {
   return feature != Feature::ShowFps && feature != Feature::Haptics;
 }
 
+bool Ready() {
+  return gStatus.coreReady.load(std::memory_order_relaxed) ||
+         gStatus.fallbackMode.load(std::memory_order_relaxed);
+}
+
+bool FeatureAvailable(Feature feature) {
+  if (feature == Feature::ShowFps || feature == Feature::Haptics) return true;
+  if (gStatus.coreReady.load(std::memory_order_relaxed)) return true;
+  if (!gStatus.fallbackMode.load(std::memory_order_relaxed)) return false;
+  switch (feature) {
+    case Feature::InfiniteJump:
+    case Feature::Speed:
+    case Feature::HighJump:
+    case Feature::AutoSprint:
+    case Feature::Reach:
+      return true;
+    default:
+      return false;
+  }
+}
+
 const char *StatusMessage() { return gStatusMessage; }
 
 const char *Diagnostics() { return gDiagnostics; }
@@ -183,13 +205,19 @@ constexpr uintptr_t kFovModifierRVA = 0xcbbf0;
 constexpr uintptr_t kHurtCameraRVA = 0xcbd6c;
 constexpr uintptr_t kBlockmanInstanceRVA = 0x1c854;
 constexpr uintptr_t kSetReachRVA = 0x6c7be8;
+constexpr uintptr_t kMainPlayerVtableRVA = 0x1cf73a8;
 
 constexpr size_t kPlayerControlEntityOffset = 72;
 constexpr size_t kBlockmanMainPlayerOffset = 128;
+constexpr size_t kPlayerControlInMainPlayerOffset = 3120;
 constexpr size_t kEntityMotionXOffset = 1384;
 constexpr size_t kEntityMotionYOffset = 1388;
 constexpr size_t kEntityMotionZOffset = 1392;
 constexpr size_t kBlockmanReachOffset = 448;
+constexpr size_t kJumpVtableSlot = 106;
+constexpr size_t kTryMoveVtableSlot = 109;
+constexpr size_t kMainPlayerVtableBytes = 0x420;
+constexpr size_t kMainPlayerVtableAddressPointOffset = 0x10;
 
 constexpr uint8_t kTargetUUID[16] = {
     0x8c, 0x42, 0x47, 0xdf, 0x5d, 0x54, 0x3c, 0xe2,
@@ -204,6 +232,7 @@ constexpr float kMaxMoveSpeedArgument = 6.0f;
 using PlayerTickFn = void (*)(void *);
 using PlayerJumpFn = bool (*)(void *);
 using TryMoveFn = void (*)(void *, const void *, const void *, bool, float);
+using PlayerControlJumpFn = bool (*)(void *);
 using DoHurtFn = float (*)(void *, const void *, int);
 using FovModifierFn = float (*)(void *, float, int);
 using HurtCameraFn = void (*)(void *, float, void *);
@@ -227,6 +256,14 @@ float g_savedReach = 0.0f;
 double g_lastReachApply = 0.0;
 void *g_reachBlockman = nullptr;
 std::atomic<double> g_lastAutoJump{0.0};
+
+uintptr_t g_frameworkBase = 0;
+TryMoveFn g_tryMoveDirect = nullptr;
+PlayerControlJumpFn g_pcJumpDirect = nullptr;
+std::atomic<void *> g_fbMainPlayer{nullptr};
+void *g_fbShadowVtable = nullptr;
+float g_fbLastVy = 0.0f;
+std::atomic<bool> g_fbPollStarted{false};
 
 bool bk_coreReady() {
   return bk::gStatus.coreReady.load(std::memory_order_relaxed);
@@ -296,15 +333,8 @@ __attribute__((noinline)) int bk_call_canary(int (*fn)(int), int value) {
   return fn(value);
 }
 
-void bk_applyJumpBoost(void *control, bool jumpResult) {
-  if (!jumpResult || !control) return;
-  if (!bk::Flag(bk::Feature::HighJump)) return;
-
-  void *entity =
-      *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(control) +
-                                 kPlayerControlEntityOffset);
-  if (!entity) return;
-
+void bk_boostJumpForEntity(void *entity) {
+  if (!entity || !bk::Flag(bk::Feature::HighJump)) return;
   float *velocityY =
       reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(entity) +
                                 kEntityMotionYOffset);
@@ -321,17 +351,30 @@ void bk_applyJumpBoost(void *control, bool jumpResult) {
   *velocityY = boosted;
 }
 
-void bk_maybeAutoJump(void *control) {
-  if (!bk::Flag(bk::Feature::InfiniteJump) || !g_origPlayerJump) return;
-  const double now = CACurrentMediaTime();
+void bk_applyJumpBoost(void *control, bool jumpResult) {
+  if (!jumpResult || !control) return;
+  void *entity =
+      *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(control) +
+                                 kPlayerControlEntityOffset);
+  bk_boostJumpForEntity(entity);
+}
+
+bool bk_takeAutoJumpSlot(double now) {
   double previous = g_lastAutoJump.load(std::memory_order_relaxed);
   for (;;) {
-    if (previous > 0.0 && now - previous < kAutoJumpIntervalSeconds) return;
+    if (previous > 0.0 && now - previous < kAutoJumpIntervalSeconds) {
+      return false;
+    }
     if (g_lastAutoJump.compare_exchange_weak(previous, now,
                                              std::memory_order_relaxed)) {
-      break;
+      return true;
     }
   }
+}
+
+void bk_maybeAutoJump(void *control) {
+  if (!bk::Flag(bk::Feature::InfiniteJump) || !g_origPlayerJump) return;
+  if (!bk_takeAutoJumpSlot(CACurrentMediaTime())) return;
   const bool result = g_origPlayerJump(control);
   bk_applyJumpBoost(control, result);
 }
@@ -381,6 +424,100 @@ void *bk_resolveMainPlayer(void *fallbackEntity) {
     }
   }
   return fallbackEntity;
+}
+
+// Fallback for installations where inline code patching is blocked by code
+// signing. Only the main player's writable vptr is redirected; all other
+// entries (including the RTTI header) are copied verbatim.
+void bk_fallbackTryMove(void *self, const void *direction,
+                        const void *direction2, bool sprint, float speed) {
+  if (self) {
+    float *velocityY =
+        reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(self) +
+                                  kEntityMotionYOffset);
+    void *control = *reinterpret_cast<void **>(
+        reinterpret_cast<uint8_t *>(self) + kPlayerControlInMainPlayerOffset);
+
+    bool autoJumped = false;
+    if (control && g_pcJumpDirect && bk::Flag(bk::Feature::InfiniteJump) &&
+        bk_takeAutoJumpSlot(CACurrentMediaTime())) {
+      const bool jumped = g_pcJumpDirect(control);
+      if (jumped) {
+        bk_boostJumpForEntity(self);
+        autoJumped = true;
+      }
+    }
+    if (!autoJumped && bk::Flag(bk::Feature::HighJump)) {
+      const float current = *velocityY;
+      if (std::isfinite(current) && current > 0.02f && g_fbLastVy <= 0.02f) {
+        bk_boostJumpForEntity(self);
+      }
+    }
+    g_fbLastVy = *velocityY;
+
+    bk_applyReach();
+    if (bk::Flag(bk::Feature::AutoSprint)) sprint = true;
+    if (bk::Flag(bk::Feature::Speed) && std::isfinite(speed) && speed > 0.0f) {
+      float scaled = speed * bk::Number(bk::Value::Speed);
+      if (std::isfinite(scaled)) {
+        if (scaled > kMaxMoveSpeedArgument) scaled = kMaxMoveSpeedArgument;
+        speed = scaled;
+      }
+    }
+  }
+  if (g_tryMoveDirect) {
+    g_tryMoveDirect(self, direction, direction2, sprint, speed);
+  }
+}
+
+void bk_fallbackPoll(void) {
+  if (!g_blockmanInstance || g_frameworkBase == 0) return;
+  void *blockman = g_blockmanInstance();
+  if (!blockman) return;
+  void *mainPlayer = *reinterpret_cast<void **>(
+      reinterpret_cast<uint8_t *>(blockman) + kBlockmanMainPlayerOffset);
+  if (!mainPlayer) return;
+  g_mainEntity.store(mainPlayer, std::memory_order_relaxed);
+
+  void *currentVptr = *reinterpret_cast<void **>(mainPlayer);
+  if (g_fbShadowVtable && currentVptr == g_fbShadowVtable) return;
+  const uintptr_t expectedVptr = g_frameworkBase + kMainPlayerVtableRVA;
+  if (reinterpret_cast<uintptr_t>(currentVptr) != expectedVptr) return;
+
+  const auto *entries = reinterpret_cast<const uintptr_t *>(currentVptr);
+  if (entries[kJumpVtableSlot] != g_frameworkBase + kPlayerJumpRVA) return;
+  if (entries[kTryMoveVtableSlot] != g_frameworkBase + kTryMoveRVA) return;
+
+  auto *block = static_cast<uintptr_t *>(std::malloc(kMainPlayerVtableBytes));
+  if (!block) return;
+  std::memcpy(block,
+              reinterpret_cast<const void *>(expectedVptr -
+                                             kMainPlayerVtableAddressPointOffset),
+              kMainPlayerVtableBytes);
+  auto *shadow = reinterpret_cast<uintptr_t *>(
+      reinterpret_cast<uint8_t *>(block) + kMainPlayerVtableAddressPointOffset);
+  shadow[kTryMoveVtableSlot] =
+      reinterpret_cast<uintptr_t>(&bk_fallbackTryMove);
+
+  g_fbShadowVtable = shadow;
+  g_fbLastVy = 0.0f;
+  __atomic_store_n(reinterpret_cast<uintptr_t *>(mainPlayer),
+                   reinterpret_cast<uintptr_t>(shadow), __ATOMIC_RELEASE);
+  bk::gStatus.fallbackPatched.store(true, std::memory_order_relaxed);
+  NSLog(@"[BlockmanMenu] fallback player vtable installed");
+}
+
+void bk_startFallbackPolling(void) {
+  if (g_fbPollStarted.exchange(true)) return;
+  NSTimer *timer =
+      [NSTimer timerWithTimeInterval:0.2
+                              repeats:YES
+                                block:^(NSTimer *timer) {
+                                  (void)timer;
+                                  bk_fallbackPoll();
+                                }];
+  [[NSRunLoop mainRunLoop] addTimer:timer forMode:NSRunLoopCommonModes];
+  bk_fallbackPoll();
 }
 
 void bk_playerTickHook(void *control) {
@@ -527,6 +664,9 @@ extern "C" void BKClientInstall(void) {
       reinterpret_cast<BlockmanInstanceFn>(base + kBlockmanInstanceRVA);
   g_setReachDistance =
       reinterpret_cast<SetReachFn>(base + kSetReachRVA);
+  g_frameworkBase = base;
+  g_tryMoveDirect = reinterpret_cast<TryMoveFn>(base + kTryMoveRVA);
+  g_pcJumpDirect = reinterpret_cast<PlayerControlJumpFn>(base + kPlayerJumpRVA);
 
   const int probeKr = bk_probeCodeWrite(base + kPlayerTickRVA);
   void *canaryOrigin = nullptr;
@@ -586,6 +726,10 @@ extern "C" void BKClientInstall(void) {
   bk::gStatus.hookCount.store(ok, std::memory_order_relaxed);
   const bool ready = ok == kHookTotal;
   bk::gStatus.coreReady.store(ready, std::memory_order_relaxed);
+  if (!ready) {
+    bk::gStatus.fallbackMode.store(true, std::memory_order_relaxed);
+    bk_startFallbackPolling();
+  }
   if (ready) {
     bk_setMessage("Sẵn sàng");
   } else if (firstMissing) {
@@ -594,7 +738,7 @@ extern "C" void BKClientInstall(void) {
   } else {
     bk_setMessage("Không hook được engine game");
   }
-  bk_setDiagnostics(ready ? "sẵn sàng" : "hook thất bại", ok, probeKr,
+  bk_setDiagnostics(ready ? "sẵn sàng" : "chế độ dự phòng", ok, probeKr,
                     canaryRc, canaryCallOk);
 
   NSLog(@"[BlockmanMenu] hooks %d/%d, core=%@, message=%s", ok, kHookTotal,
