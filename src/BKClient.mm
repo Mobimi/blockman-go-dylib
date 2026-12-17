@@ -11,6 +11,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <mutex>
 
 #include "dobby.h"
 
@@ -180,7 +181,10 @@ constexpr uintptr_t kBlockmanInstanceRVA = 0x1c854;
 constexpr uintptr_t kSetReachRVA = 0x6c7be8;
 
 constexpr size_t kPlayerControlEntityOffset = 72;
+constexpr size_t kBlockmanMainPlayerOffset = 128;
+constexpr size_t kEntityMotionXOffset = 1384;
 constexpr size_t kEntityMotionYOffset = 1388;
+constexpr size_t kEntityMotionZOffset = 1392;
 constexpr size_t kBlockmanReachOffset = 448;
 
 constexpr uint8_t kTargetUUID[16] = {
@@ -193,14 +197,14 @@ constexpr double kReachSyncIntervalSeconds = 0.25;
 constexpr float kMaxBoostedJumpVelocity = 4.0f;
 constexpr float kMaxMoveSpeedArgument = 6.0f;
 
-using PlayerTickFn = uint64_t (*)(void *);
-using PlayerJumpFn = uint64_t (*)(void *);
-using TryMoveFn = uint64_t (*)(void *, const void *, const void *, bool, float);
+using PlayerTickFn = void (*)(void *);
+using PlayerJumpFn = bool (*)(void *);
+using TryMoveFn = void (*)(void *, const void *, const void *, bool, float);
 using DoHurtFn = float (*)(void *, const void *, int);
 using FovModifierFn = float (*)(void *, float, int);
-using HurtCameraFn = uint64_t (*)(void *, float, void *);
+using HurtCameraFn = void (*)(void *, float, void *);
 using BlockmanInstanceFn = void *(*)(void);
-using SetReachFn = uint64_t (*)(void *, float);
+using SetReachFn = void (*)(void *, float);
 
 PlayerTickFn g_origPlayerTick = nullptr;
 PlayerJumpFn g_origPlayerJump = nullptr;
@@ -213,10 +217,12 @@ SetReachFn g_setReachDistance = nullptr;
 
 std::atomic<void *> g_mainEntity{nullptr};
 std::atomic<bool> g_installAttempted{false};
-bool g_reachWasApplied = false;
+std::atomic<bool> g_reachWasApplied{false};
+std::mutex g_reachMutex;
 float g_savedReach = 0.0f;
 double g_lastReachApply = 0.0;
-double g_lastAutoJump = 0.0;
+void *g_reachBlockman = nullptr;
+std::atomic<double> g_lastAutoJump{0.0};
 
 bool bk_coreReady() {
   return bk::gStatus.coreReady.load(std::memory_order_relaxed);
@@ -262,7 +268,7 @@ bool bk_hook(void *target, void *replacement, Fn *originalOut) {
   return true;
 }
 
-void bk_applyJumpBoost(void *control, uint64_t jumpResult) {
+void bk_applyJumpBoost(void *control, bool jumpResult) {
   if (!jumpResult || !control) return;
   if (!bk::Flag(bk::Feature::HighJump)) return;
 
@@ -290,25 +296,39 @@ void bk_applyJumpBoost(void *control, uint64_t jumpResult) {
 void bk_maybeAutoJump(void *control) {
   if (!bk::Flag(bk::Feature::InfiniteJump) || !g_origPlayerJump) return;
   const double now = CACurrentMediaTime();
-  if (g_lastAutoJump > 0.0 &&
-      now - g_lastAutoJump < kAutoJumpIntervalSeconds) {
-    return;
+  double previous = g_lastAutoJump.load(std::memory_order_relaxed);
+  for (;;) {
+    if (previous > 0.0 && now - previous < kAutoJumpIntervalSeconds) return;
+    if (g_lastAutoJump.compare_exchange_weak(previous, now,
+                                             std::memory_order_relaxed)) {
+      break;
+    }
   }
-  g_lastAutoJump = now;
-  const uint64_t result = g_origPlayerJump(control);
+  const bool result = g_origPlayerJump(control);
   bk_applyJumpBoost(control, result);
 }
 
 void bk_applyReach() {
   if (!g_blockmanInstance || !g_setReachDistance) return;
+  const bool enabled = bk::Flag(bk::Feature::Reach);
+  if (!enabled && !g_reachWasApplied.load(std::memory_order_relaxed)) return;
+
+  std::lock_guard<std::mutex> guard(g_reachMutex);
   void *blockman = g_blockmanInstance();
   if (!blockman) return;
+  if (g_reachBlockman != blockman) {
+    g_reachBlockman = blockman;
+    g_reachWasApplied.store(false, std::memory_order_relaxed);
+    g_savedReach = 0.0f;
+    g_lastReachApply = 0.0;
+  }
 
-  if (bk::Flag(bk::Feature::Reach)) {
-    if (!g_reachWasApplied) {
-      g_reachWasApplied = true;
+  if (enabled) {
+    if (!g_reachWasApplied.load(std::memory_order_relaxed)) {
+      g_reachWasApplied.store(true, std::memory_order_relaxed);
       g_savedReach = *reinterpret_cast<float *>(
           reinterpret_cast<uint8_t *>(blockman) + kBlockmanReachOffset);
+      g_lastReachApply = 0.0;
     }
     const double now = CACurrentMediaTime();
     if (g_lastReachApply == 0.0 ||
@@ -316,37 +336,51 @@ void bk_applyReach() {
       g_setReachDistance(blockman, bk::Number(bk::Value::Reach));
       g_lastReachApply = now;
     }
-  } else if (g_reachWasApplied) {
+  } else {
     g_setReachDistance(blockman, g_savedReach);
-    g_reachWasApplied = false;
+    g_reachWasApplied.store(false, std::memory_order_relaxed);
+    g_lastReachApply = 0.0;
   }
 }
 
-uint64_t bk_playerTickHook(void *control) {
-  if (!control || !g_origPlayerTick) return 0;
+void *bk_resolveMainPlayer(void *fallbackEntity) {
+  if (g_blockmanInstance) {
+    void *blockman = g_blockmanInstance();
+    if (blockman) {
+      void *mainPlayer = *reinterpret_cast<void **>(
+          reinterpret_cast<uint8_t *>(blockman) + kBlockmanMainPlayerOffset);
+      if (mainPlayer) return mainPlayer;
+    }
+  }
+  return fallbackEntity;
+}
+
+void bk_playerTickHook(void *control) {
+  if (!control || !g_origPlayerTick) return;
 
   void *entity =
       *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(control) +
                                  kPlayerControlEntityOffset);
-  g_mainEntity.store(entity, std::memory_order_relaxed);
+  void *localEntity = bk_resolveMainPlayer(entity);
+  g_mainEntity.store(localEntity, std::memory_order_relaxed);
 
-  if (entity && bk_coreReady()) {
+  if (entity && entity == localEntity && bk_coreReady()) {
     bk_applyReach();
     bk_maybeAutoJump(control);
   }
 
-  return g_origPlayerTick(control);
+  g_origPlayerTick(control);
 }
 
-uint64_t bk_playerJumpHook(void *control) {
-  if (!control || !g_origPlayerJump) return 0;
-  const uint64_t result = g_origPlayerJump(control);
+bool bk_playerJumpHook(void *control) {
+  if (!control || !g_origPlayerJump) return false;
+  const bool result = g_origPlayerJump(control);
   if (bk_coreReady()) bk_applyJumpBoost(control, result);
   return result;
 }
 
-uint64_t bk_tryMoveHook(void *self, const void *direction,
-                        const void *direction2, bool sprint, float speed) {
+void bk_tryMoveHook(void *self, const void *direction, const void *direction2,
+                    bool sprint, float speed) {
   void *mainEntity = g_mainEntity.load(std::memory_order_relaxed);
   if (self && self == mainEntity && bk_coreReady()) {
     if (bk::Flag(bk::Feature::AutoSprint)) sprint = true;
@@ -358,17 +392,35 @@ uint64_t bk_tryMoveHook(void *self, const void *direction,
       }
     }
   }
-  if (!g_origTryMove) return 0;
-  return g_origTryMove(self, direction, direction2, sprint, speed);
+  if (g_origTryMove) g_origTryMove(self, direction, direction2, sprint, speed);
 }
 
 float bk_doHurtHook(void *self, const void *direction, int hurtTicks) {
-  if (self && self == g_mainEntity.load(std::memory_order_relaxed) &&
-      bk_coreReady() && bk::Flag(bk::Feature::AntiKnockback)) {
-    return 0.0f;
+  if (!self || !g_origDoHurt) return 0.0f;
+
+  const bool protect = self == g_mainEntity.load(std::memory_order_relaxed) &&
+                       bk_coreReady() &&
+                       bk::Flag(bk::Feature::AntiKnockback);
+  float savedX = 0.0f;
+  float savedY = 0.0f;
+  float savedZ = 0.0f;
+  if (protect) {
+    auto *base = reinterpret_cast<uint8_t *>(self);
+    savedX = *reinterpret_cast<float *>(base + kEntityMotionXOffset);
+    savedY = *reinterpret_cast<float *>(base + kEntityMotionYOffset);
+    savedZ = *reinterpret_cast<float *>(base + kEntityMotionZOffset);
   }
-  if (!g_origDoHurt) return 0.0f;
-  return g_origDoHurt(self, direction, hurtTicks);
+
+  const float result = g_origDoHurt(self, direction, hurtTicks);
+  if (protect) {
+    // Preserve hurt timing, invulnerability and other state; only undo the
+    // knockback velocity that doHurt wrote.
+    auto *base = reinterpret_cast<uint8_t *>(self);
+    *reinterpret_cast<float *>(base + kEntityMotionXOffset) = savedX;
+    *reinterpret_cast<float *>(base + kEntityMotionYOffset) = savedY;
+    *reinterpret_cast<float *>(base + kEntityMotionZOffset) = savedZ;
+  }
+  return result;
 }
 
 float bk_fovModifierHook(void *self, float partial, int flag) {
@@ -380,10 +432,9 @@ float bk_fovModifierHook(void *self, float partial, int flag) {
   return g_origFovModifier(self, partial, flag);
 }
 
-uint64_t bk_hurtCameraHook(void *self, float partial, void *matrix) {
-  if (bk_coreReady() && bk::Flag(bk::Feature::NoHurtCamera)) return 0;
-  if (!g_origHurtCamera) return 0;
-  return g_origHurtCamera(self, partial, matrix);
+void bk_hurtCameraHook(void *self, float partial, void *matrix) {
+  if (bk_coreReady() && bk::Flag(bk::Feature::NoHurtCamera)) return;
+  if (g_origHurtCamera) g_origHurtCamera(self, partial, matrix);
 }
 
 void bk_setMessage(const char *text) {

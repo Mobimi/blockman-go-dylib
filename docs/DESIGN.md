@@ -59,7 +59,7 @@ Tất cả RVA dưới đây tính từ base của `BlockModsGameNewKit` (image 
 | `0x15d46c` | `PlayerControl::tick` | Lấy `PlayerControl*`, entity local; auto jump, sync reach |
 | `0x15f024` | `PlayerControl::jump` | Nhân vận tốc Y sau cú nhảy thật (High Jump) |
 | `0x12f5b0` | `EntityClient::tryMove(this, dir, dir2, sprint, speed)` | Nhân tham số `speed` khi đúng main entity; ép `sprint=true` |
-| `0x90a1f4` | `Entity::doHurt` | Bỏ qua cho main entity khi bật Anti-Knockback |
+| `0x90a1f4` | `Entity::doHurt` | Gọi gốc; khi bật Anti-Knockback thì khôi phục 3 thành phần vận tốc (giữ hurt timer) |
 | `0xcbbf0` | `RenderWorld::getFOVModifier` | Nhân FOV trả về theo `target/70` |
 | `0xcbd6c` | `RenderWorld::hurtCemaraEffect` | Bỏ qua khi bật tắt rung camera |
 | `0x1c854` | `Singleton<Blockman>::Instance` | Gọi trực tiếp để lấy singleton |
@@ -88,7 +88,8 @@ dùng bấm.
 - **Siêu nhảy** — bật/tắt + slider 1.0–2.5×; nhân vận tốc Y của cú nhảy chính.
 - **Tự chạy nước rút** — bật/tắt; ép cờ sprint trong `tryMove`.
 - **Tầm với** — bật/tắt + slider 3–12 m; lưu giá trị gốc của game và khôi phục khi tắt.
-- **Chống đẩy lùi** — bật/tắt; bỏ qua `Entity::doHurt` cho main entity (client-side).
+- **Chống đẩy lùi** — bật/tắt; vẫn gọi `Entity::doHurt` để giữ hurt timer/invulnerability,
+  nhưng khôi phục vận tốc X/Y/Z trước cú gọi cho main entity (client-side).
 - **Tắt rung camera** — bật/tắt; bỏ qua `hurtCemaraEffect`.
 - **FOV** — bật/tắt + slider 70–110; nhân FOV trả về với hệ số `target/70`.
 - **Hiện FPS** — bật/tắt; FPS của CADisplayLink hiển thị ở footer menu.

@@ -86,10 +86,6 @@ static bk::Rect BKGeometryRect(CGRect rect) {
                   rect.size.height};
 }
 
-static CGRect BKCGRectFromGeometry(const bk::Rect &rect) {
-  return CGRectMake(rect.x, rect.y, rect.width, rect.height);
-}
-
 static bk::Feature BKFeatureForValue(bk::Value value) {
   switch (value) {
     case bk::Value::Speed:
@@ -163,7 +159,9 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
   UIView *hit = [super hitTest:point withEvent:event];
-  return hit == self ? nil : hit;
+  UIView *root = self.rootViewController.view;
+  if (!hit || hit == self || hit == root) return nil;
+  return [hit isDescendantOfView:root] ? hit : nil;
 }
 @end
 
@@ -231,6 +229,39 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
 @property(nonatomic, assign) NSUInteger fpsFrameCount;
 @property(nonatomic, assign) double currentFps;
 
+- (void)bk_buildMenu;
+- (UIView *)bk_separator;
+- (UIView *)bk_buildHeader;
+- (UIView *)bk_buildTabs;
+- (UIScrollView *)bk_buildScroll;
+- (UILabel *)bk_sectionLabel:(NSString *)text;
+- (UIStackView *)bk_movementPage;
+- (UIStackView *)bk_assistPage;
+- (UIStackView *)bk_otherPage;
+- (UIView *)bk_featureRowFor:(NSInteger)featureRaw
+                       title:(NSString *)title
+                    subtitle:(NSString *)subtitle
+                      symbol:(NSString *)symbol
+                   hasSlider:(BOOL)hasSlider
+                    valueRaw:(NSInteger)valueRaw;
+- (UIView *)bk_infoCardWithTitle:(NSString *)title text:(NSString *)text;
+- (UIView *)bk_buildFooter;
+- (void)bk_buildToggleButton;
+- (void)bk_updateTabSelection;
+- (void)bk_updateValueLabelForValue:(bk::Value)value;
+- (void)bk_syncControlsFromState;
+- (void)bk_updateHeaderStatus;
+- (void)bk_updateFooter;
+- (void)bk_updateFpsLink;
+- (CGPoint)bk_centeredMenuCenter;
+- (void)bk_recenterMenu;
+- (void)bk_placeButtonDefault;
+- (void)bk_clampButtonCenter;
+- (void)bk_hapticLight;
+- (void)bk_hapticSelect;
+- (void)bk_setButtonOpen:(BOOL)open;
+- (void)bk_showMenuAnimated;
+- (void)bk_hideMenuAnimated;
 - (void)bk_switchChanged:(UISwitch *)sender;
 - (void)bk_sliderChanged:(UISlider *)sender;
 - (void)bk_tabTapped:(UIButton *)sender;
@@ -340,6 +371,10 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
                          (void)context;
                          BKMenuController *strongSelf = weakSelf;
                          if (!strongSelf) return;
+                         UIWindow *window = strongSelf.view.window;
+                         if (window.windowScene) {
+                           window.frame = window.windowScene.coordinateSpace.bounds;
+                         }
                          [strongSelf.view setNeedsLayout];
                          [strongSelf.view layoutIfNeeded];
                          if (strongSelf.menuVisible) [strongSelf bk_recenterMenu];
@@ -1247,7 +1282,8 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
         CGPointMake(self.buttonDragStartCenter.x + translation.x,
                     self.buttonDragStartCenter.y + translation.y);
     [self bk_clampButtonCenter];
-  } else if (gesture.state == UIGestureRecognizerStateEnded) {
+  } else if (gesture.state == UIGestureRecognizerStateEnded ||
+             gesture.state == UIGestureRecognizerStateCancelled) {
     [self bk_clampButtonCenter];
   }
 }

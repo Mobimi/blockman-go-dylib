@@ -33,6 +33,7 @@ cmake -S "$DOBBY" -B "$BUILD/dobby" \
   -DCMAKE_C_COMPILER="$IOS_CC" \
   -DCMAKE_CXX_COMPILER="$IOS_CXX" \
   -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
   -DDOBBY_DEBUG=OFF
 cmake --build "$BUILD/dobby" --target dobby_static --parallel 4
 
@@ -52,7 +53,7 @@ echo "== BlockmanMenu.dylib =="
   "$ROOT/src/BKOverlay.mm" \
   "$DOBBY_LIB" \
   -dynamiclib \
-  -framework UIKit -framework Foundation -framework QuartzCore \
+  -framework UIKit -framework Foundation -framework QuartzCore -framework CoreGraphics \
   -Wl,-install_name,@rpath/BlockmanMenu.dylib \
   -o "$DIST/BlockmanMenu.dylib"
 
