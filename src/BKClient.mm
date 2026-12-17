@@ -260,7 +260,6 @@ std::atomic<double> g_lastAutoJump{0.0};
 uintptr_t g_frameworkBase = 0;
 TryMoveFn g_tryMoveDirect = nullptr;
 PlayerControlJumpFn g_pcJumpDirect = nullptr;
-std::atomic<void *> g_fbMainPlayer{nullptr};
 void *g_fbShadowVtable = nullptr;
 float g_fbLastVy = 0.0f;
 std::atomic<bool> g_fbPollStarted{false};
