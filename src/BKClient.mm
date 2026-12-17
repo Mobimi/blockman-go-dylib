@@ -1,0 +1,475 @@
+#import "BKState.h"
+
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
+#import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <mach/machine.h>
+
+#include <atomic>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+
+#include "dobby.h"
+
+namespace bk {
+
+Settings gSettings;
+RuntimeStatus gStatus;
+char gStatusMessage[160] = "Chưa khởi tạo";
+
+bool Flag(Feature feature) {
+  switch (feature) {
+    case Feature::InfiniteJump:
+      return gSettings.infiniteJump.load(std::memory_order_relaxed);
+    case Feature::Speed:
+      return gSettings.speedEnabled.load(std::memory_order_relaxed);
+    case Feature::HighJump:
+      return gSettings.highJumpEnabled.load(std::memory_order_relaxed);
+    case Feature::AutoSprint:
+      return gSettings.autoSprint.load(std::memory_order_relaxed);
+    case Feature::Reach:
+      return gSettings.reachEnabled.load(std::memory_order_relaxed);
+    case Feature::Fov:
+      return gSettings.fovEnabled.load(std::memory_order_relaxed);
+    case Feature::AntiKnockback:
+      return gSettings.antiKnockback.load(std::memory_order_relaxed);
+    case Feature::NoHurtCamera:
+      return gSettings.noHurtCamera.load(std::memory_order_relaxed);
+    case Feature::ShowFps:
+      return gSettings.showFps.load(std::memory_order_relaxed);
+    case Feature::Haptics:
+      return gSettings.haptics.load(std::memory_order_relaxed);
+    default:
+      return false;
+  }
+}
+
+void SetFlag(Feature feature, bool enabled) {
+  switch (feature) {
+    case Feature::InfiniteJump:
+      gSettings.infiniteJump.store(enabled, std::memory_order_relaxed);
+      break;
+    case Feature::Speed:
+      gSettings.speedEnabled.store(enabled, std::memory_order_relaxed);
+      break;
+    case Feature::HighJump:
+      gSettings.highJumpEnabled.store(enabled, std::memory_order_relaxed);
+      break;
+    case Feature::AutoSprint:
+      gSettings.autoSprint.store(enabled, std::memory_order_relaxed);
+      break;
+    case Feature::Reach:
+      gSettings.reachEnabled.store(enabled, std::memory_order_relaxed);
+      break;
+    case Feature::Fov:
+      gSettings.fovEnabled.store(enabled, std::memory_order_relaxed);
+      break;
+    case Feature::AntiKnockback:
+      gSettings.antiKnockback.store(enabled, std::memory_order_relaxed);
+      break;
+    case Feature::NoHurtCamera:
+      gSettings.noHurtCamera.store(enabled, std::memory_order_relaxed);
+      break;
+    case Feature::ShowFps:
+      gSettings.showFps.store(enabled, std::memory_order_relaxed);
+      break;
+    case Feature::Haptics:
+      gSettings.haptics.store(enabled, std::memory_order_relaxed);
+      break;
+    default:
+      break;
+  }
+}
+
+float DefaultNumber(Value value) {
+  switch (value) {
+    case Value::Speed:
+      return 1.5f;
+    case Value::HighJump:
+      return 1.6f;
+    case Value::Reach:
+      return 7.0f;
+    case Value::Fov:
+      return 90.0f;
+    default:
+      return 0.0f;
+  }
+}
+
+float Number(Value value) {
+  switch (value) {
+    case Value::Speed:
+      return gSettings.speedMultiplier.load(std::memory_order_relaxed);
+    case Value::HighJump:
+      return gSettings.highJumpMultiplier.load(std::memory_order_relaxed);
+    case Value::Reach:
+      return gSettings.reachDistance.load(std::memory_order_relaxed);
+    case Value::Fov:
+      return gSettings.fovTarget.load(std::memory_order_relaxed);
+    default:
+      return 0.0f;
+  }
+}
+
+void SetNumber(Value value, float number) {
+  if (!std::isfinite(number)) return;
+  switch (value) {
+    case Value::Speed: {
+      if (number < 1.0f) number = 1.0f;
+      if (number > 3.0f) number = 3.0f;
+      gSettings.speedMultiplier.store(number, std::memory_order_relaxed);
+      break;
+    }
+    case Value::HighJump: {
+      if (number < 1.0f) number = 1.0f;
+      if (number > 2.5f) number = 2.5f;
+      gSettings.highJumpMultiplier.store(number, std::memory_order_relaxed);
+      break;
+    }
+    case Value::Reach: {
+      if (number < 3.0f) number = 3.0f;
+      if (number > 12.0f) number = 12.0f;
+      gSettings.reachDistance.store(number, std::memory_order_relaxed);
+      break;
+    }
+    case Value::Fov: {
+      if (number < 70.0f) number = 70.0f;
+      if (number > 110.0f) number = 110.0f;
+      gSettings.fovTarget.store(number, std::memory_order_relaxed);
+      break;
+    }
+    default:
+      break;
+  }
+}
+
+bool FeatureNeedsHooks(Feature feature) {
+  return feature != Feature::ShowFps && feature != Feature::Haptics;
+}
+
+const char *StatusMessage() { return gStatusMessage; }
+
+void DisableGameplayFeatures() {
+  for (int i = 0; i < static_cast<int>(Feature::Haptics); ++i) {
+    SetFlag(static_cast<Feature>(i), false);
+  }
+}
+
+void ResetValueDefaults() {
+  SetNumber(Value::Speed, DefaultNumber(Value::Speed));
+  SetNumber(Value::HighJump, DefaultNumber(Value::HighJump));
+  SetNumber(Value::Reach, DefaultNumber(Value::Reach));
+  SetNumber(Value::Fov, DefaultNumber(Value::Fov));
+}
+
+}  // namespace bk
+
+namespace {
+
+// Blockman GO 3.34.1, BlockModsGameNewKit.framework (arm64).
+constexpr uintptr_t kPlayerTickRVA = 0x15d46c;
+constexpr uintptr_t kPlayerJumpRVA = 0x15f024;
+constexpr uintptr_t kTryMoveRVA = 0x12f5b0;
+constexpr uintptr_t kDoHurtRVA = 0x90a1f4;
+constexpr uintptr_t kFovModifierRVA = 0xcbbf0;
+constexpr uintptr_t kHurtCameraRVA = 0xcbd6c;
+constexpr uintptr_t kBlockmanInstanceRVA = 0x1c854;
+constexpr uintptr_t kSetReachRVA = 0x6c7be8;
+
+constexpr size_t kPlayerControlEntityOffset = 72;
+constexpr size_t kEntityMotionYOffset = 1388;
+constexpr size_t kBlockmanReachOffset = 448;
+
+constexpr uint8_t kTargetUUID[16] = {
+    0x8c, 0x42, 0x47, 0xdf, 0x5d, 0x54, 0x3c, 0xe2,
+    0x8f, 0x5c, 0xb7, 0xb8, 0xfa, 0xf8, 0x83, 0xf5};
+
+constexpr int kHookTotal = 6;
+constexpr double kAutoJumpIntervalSeconds = 0.10;
+constexpr double kReachSyncIntervalSeconds = 0.25;
+constexpr float kMaxBoostedJumpVelocity = 4.0f;
+constexpr float kMaxMoveSpeedArgument = 6.0f;
+
+using PlayerTickFn = uint64_t (*)(void *);
+using PlayerJumpFn = uint64_t (*)(void *);
+using TryMoveFn = uint64_t (*)(void *, const void *, const void *, bool, float);
+using DoHurtFn = float (*)(void *, const void *, int);
+using FovModifierFn = float (*)(void *, float, int);
+using HurtCameraFn = uint64_t (*)(void *, float, void *);
+using BlockmanInstanceFn = void *(*)(void);
+using SetReachFn = uint64_t (*)(void *, float);
+
+PlayerTickFn g_origPlayerTick = nullptr;
+PlayerJumpFn g_origPlayerJump = nullptr;
+TryMoveFn g_origTryMove = nullptr;
+DoHurtFn g_origDoHurt = nullptr;
+FovModifierFn g_origFovModifier = nullptr;
+HurtCameraFn g_origHurtCamera = nullptr;
+BlockmanInstanceFn g_blockmanInstance = nullptr;
+SetReachFn g_setReachDistance = nullptr;
+
+std::atomic<void *> g_mainEntity{nullptr};
+std::atomic<bool> g_installAttempted{false};
+bool g_reachWasApplied = false;
+float g_savedReach = 0.0f;
+double g_lastReachApply = 0.0;
+double g_lastAutoJump = 0.0;
+
+bool bk_coreReady() {
+  return bk::gStatus.coreReady.load(std::memory_order_relaxed);
+}
+
+uintptr_t bk_findNewKitImage() {
+  const uint32_t count = _dyld_image_count();
+  for (uint32_t i = 0; i < count; ++i) {
+    const char *name = _dyld_get_image_name(i);
+    if (name && std::strstr(name, "BlockModsGameNewKit.framework/BlockModsGameNewKit")) {
+      return reinterpret_cast<uintptr_t>(_dyld_get_image_header(i));
+    }
+  }
+  return 0;
+}
+
+bool bk_uuidMatches(uintptr_t base) {
+  const auto *header = reinterpret_cast<const struct mach_header_64 *>(base);
+  if (!header || header->magic != MH_MAGIC_64) return false;
+  if (header->cputype != CPU_TYPE_ARM64) return false;
+
+  const uint8_t *cursor = reinterpret_cast<const uint8_t *>(header + 1);
+  for (uint32_t i = 0; i < header->ncmds; ++i) {
+    const auto *command = reinterpret_cast<const struct load_command *>(cursor);
+    if (command->cmdsize < sizeof(struct load_command)) return false;
+    if (command->cmd == LC_UUID &&
+        command->cmdsize >= sizeof(struct uuid_command)) {
+      const auto *uuid = reinterpret_cast<const struct uuid_command *>(command);
+      return std::memcmp(uuid->uuid, kTargetUUID, sizeof(kTargetUUID)) == 0;
+    }
+    cursor += command->cmdsize;
+  }
+  return false;
+}
+
+template <typename Fn>
+bool bk_hook(void *target, void *replacement, Fn *originalOut) {
+  void *origin = nullptr;
+  if (DobbyHook(target, replacement, &origin) != 0 || origin == nullptr) {
+    return false;
+  }
+  *originalOut = reinterpret_cast<Fn>(origin);
+  return true;
+}
+
+void bk_applyJumpBoost(void *control, uint64_t jumpResult) {
+  if (!jumpResult || !control) return;
+  if (!bk::Flag(bk::Feature::HighJump)) return;
+
+  void *entity =
+      *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(control) +
+                                 kPlayerControlEntityOffset);
+  if (!entity) return;
+
+  float *velocityY =
+      reinterpret_cast<float *>(reinterpret_cast<uint8_t *>(entity) +
+                                kEntityMotionYOffset);
+  const float current = *velocityY;
+  if (!std::isfinite(current) || current <= 0.0f) return;
+
+  float multiplier = bk::Number(bk::Value::HighJump);
+  if (!std::isfinite(multiplier) || multiplier < 1.0f) multiplier = 1.0f;
+  if (multiplier > 2.5f) multiplier = 2.5f;
+
+  float boosted = current * multiplier;
+  if (!std::isfinite(boosted)) return;
+  if (boosted > kMaxBoostedJumpVelocity) boosted = kMaxBoostedJumpVelocity;
+  *velocityY = boosted;
+}
+
+void bk_maybeAutoJump(void *control) {
+  if (!bk::Flag(bk::Feature::InfiniteJump) || !g_origPlayerJump) return;
+  const double now = CACurrentMediaTime();
+  if (g_lastAutoJump > 0.0 &&
+      now - g_lastAutoJump < kAutoJumpIntervalSeconds) {
+    return;
+  }
+  g_lastAutoJump = now;
+  const uint64_t result = g_origPlayerJump(control);
+  bk_applyJumpBoost(control, result);
+}
+
+void bk_applyReach() {
+  if (!g_blockmanInstance || !g_setReachDistance) return;
+  void *blockman = g_blockmanInstance();
+  if (!blockman) return;
+
+  if (bk::Flag(bk::Feature::Reach)) {
+    if (!g_reachWasApplied) {
+      g_reachWasApplied = true;
+      g_savedReach = *reinterpret_cast<float *>(
+          reinterpret_cast<uint8_t *>(blockman) + kBlockmanReachOffset);
+    }
+    const double now = CACurrentMediaTime();
+    if (g_lastReachApply == 0.0 ||
+        now - g_lastReachApply >= kReachSyncIntervalSeconds) {
+      g_setReachDistance(blockman, bk::Number(bk::Value::Reach));
+      g_lastReachApply = now;
+    }
+  } else if (g_reachWasApplied) {
+    g_setReachDistance(blockman, g_savedReach);
+    g_reachWasApplied = false;
+  }
+}
+
+uint64_t bk_playerTickHook(void *control) {
+  if (!control || !g_origPlayerTick) return 0;
+
+  void *entity =
+      *reinterpret_cast<void **>(reinterpret_cast<uint8_t *>(control) +
+                                 kPlayerControlEntityOffset);
+  g_mainEntity.store(entity, std::memory_order_relaxed);
+
+  if (entity && bk_coreReady()) {
+    bk_applyReach();
+    bk_maybeAutoJump(control);
+  }
+
+  return g_origPlayerTick(control);
+}
+
+uint64_t bk_playerJumpHook(void *control) {
+  if (!control || !g_origPlayerJump) return 0;
+  const uint64_t result = g_origPlayerJump(control);
+  if (bk_coreReady()) bk_applyJumpBoost(control, result);
+  return result;
+}
+
+uint64_t bk_tryMoveHook(void *self, const void *direction,
+                        const void *direction2, bool sprint, float speed) {
+  void *mainEntity = g_mainEntity.load(std::memory_order_relaxed);
+  if (self && self == mainEntity && bk_coreReady()) {
+    if (bk::Flag(bk::Feature::AutoSprint)) sprint = true;
+    if (bk::Flag(bk::Feature::Speed) && std::isfinite(speed) && speed > 0.0f) {
+      float scaled = speed * bk::Number(bk::Value::Speed);
+      if (std::isfinite(scaled)) {
+        if (scaled > kMaxMoveSpeedArgument) scaled = kMaxMoveSpeedArgument;
+        speed = scaled;
+      }
+    }
+  }
+  if (!g_origTryMove) return 0;
+  return g_origTryMove(self, direction, direction2, sprint, speed);
+}
+
+float bk_doHurtHook(void *self, const void *direction, int hurtTicks) {
+  if (self && self == g_mainEntity.load(std::memory_order_relaxed) &&
+      bk_coreReady() && bk::Flag(bk::Feature::AntiKnockback)) {
+    return 0.0f;
+  }
+  if (!g_origDoHurt) return 0.0f;
+  return g_origDoHurt(self, direction, hurtTicks);
+}
+
+float bk_fovModifierHook(void *self, float partial, int flag) {
+  if (bk_coreReady() && bk::Flag(bk::Feature::Fov)) {
+    const float target = bk::Number(bk::Value::Fov);
+    if (target >= 70.0f && target <= 110.0f) return target;
+  }
+  if (!g_origFovModifier) return 70.0f;
+  return g_origFovModifier(self, partial, flag);
+}
+
+uint64_t bk_hurtCameraHook(void *self, float partial, void *matrix) {
+  if (bk_coreReady() && bk::Flag(bk::Feature::NoHurtCamera)) return 0;
+  if (!g_origHurtCamera) return 0;
+  return g_origHurtCamera(self, partial, matrix);
+}
+
+void bk_setMessage(const char *text) {
+  std::snprintf(bk::gStatusMessage, sizeof(bk::gStatusMessage), "%s", text);
+}
+
+}  // namespace
+
+extern "C" void BKClientInstall(void) {
+  if (g_installAttempted.exchange(true)) return;
+
+  const uintptr_t base = bk_findNewKitImage();
+  if (!base) {
+    bk_setMessage("Không tìm thấy BlockModsGameNewKit");
+    NSLog(@"[BlockmanMenu] BlockModsGameNewKit is not loaded");
+    return;
+  }
+
+  if (!bk_uuidMatches(base)) {
+    bk_setMessage("Chưa hỗ trợ bản game này (cần 3.34.1)");
+    NSLog(@"[BlockmanMenu] BlockModsGameNewKit build mismatch; hooks skipped");
+    return;
+  }
+
+  bk::gStatus.versionOK.store(true, std::memory_order_relaxed);
+  bk::gStatus.hookTotal.store(kHookTotal, std::memory_order_relaxed);
+  g_blockmanInstance =
+      reinterpret_cast<BlockmanInstanceFn>(base + kBlockmanInstanceRVA);
+  g_setReachDistance =
+      reinterpret_cast<SetReachFn>(base + kSetReachRVA);
+
+  int ok = 0;
+  const char *firstMissing = nullptr;
+  if (bk_hook(reinterpret_cast<void *>(base + kPlayerTickRVA),
+              reinterpret_cast<void *>(&bk_playerTickHook),
+              &g_origPlayerTick)) {
+    ++ok;
+  } else if (!firstMissing) {
+    firstMissing = "PlayerControl::tick";
+  }
+  if (bk_hook(reinterpret_cast<void *>(base + kPlayerJumpRVA),
+              reinterpret_cast<void *>(&bk_playerJumpHook),
+              &g_origPlayerJump)) {
+    ++ok;
+  } else if (!firstMissing) {
+    firstMissing = "PlayerControl::jump";
+  }
+  if (bk_hook(reinterpret_cast<void *>(base + kTryMoveRVA),
+              reinterpret_cast<void *>(&bk_tryMoveHook), &g_origTryMove)) {
+    ++ok;
+  } else if (!firstMissing) {
+    firstMissing = "EntityClient::tryMove";
+  }
+  if (bk_hook(reinterpret_cast<void *>(base + kDoHurtRVA),
+              reinterpret_cast<void *>(&bk_doHurtHook), &g_origDoHurt)) {
+    ++ok;
+  } else if (!firstMissing) {
+    firstMissing = "Entity::doHurt";
+  }
+  if (bk_hook(reinterpret_cast<void *>(base + kFovModifierRVA),
+              reinterpret_cast<void *>(&bk_fovModifierHook),
+              &g_origFovModifier)) {
+    ++ok;
+  } else if (!firstMissing) {
+    firstMissing = "RenderWorld::getFOVModifier";
+  }
+  if (bk_hook(reinterpret_cast<void *>(base + kHurtCameraRVA),
+              reinterpret_cast<void *>(&bk_hurtCameraHook),
+              &g_origHurtCamera)) {
+    ++ok;
+  } else if (!firstMissing) {
+    firstMissing = "RenderWorld::hurtCemaraEffect";
+  }
+
+  bk::gStatus.hookCount.store(ok, std::memory_order_relaxed);
+  const bool ready = ok == kHookTotal;
+  bk::gStatus.coreReady.store(ready, std::memory_order_relaxed);
+  if (ready) {
+    bk_setMessage("Sẵn sàng");
+  } else if (firstMissing) {
+    std::snprintf(bk::gStatusMessage, sizeof(bk::gStatusMessage),
+                  "Không hook được: %s", firstMissing);
+  } else {
+    bk_setMessage("Không hook được engine game");
+  }
+
+  NSLog(@"[BlockmanMenu] hooks %d/%d, core=%@, message=%s", ok, kHookTotal,
+        ready ? @"ready" : @"blocked", bk::gStatusMessage);
+}

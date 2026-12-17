@@ -1,0 +1,52 @@
+name: build
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ios-dylib:
+    runs-on: macos-15
+    steps:
+      - name: Checkout source and Dobby
+        uses: actions/checkout@v4
+        with:
+          submodules: recursive
+
+      - name: Show toolchain
+        run: |
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          cmake --version | head -n 1
+
+      - name: Build and test geometry
+        run: bash scripts/build.sh
+
+      - name: Check dylib metadata
+        run: |
+          file dist/BlockmanMenu.dylib
+          codesign -dv dist/BlockmanMenu.dylib 2>&1 | grep -E 'Identifier|Format|Signature'
+
+      - name: Upload dylib artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: BlockmanMenu-dylib
+          path: |
+            dist/BlockmanMenu.dylib
+            dist/BlockmanMenu.dylib.sha256
+
+      - name: Publish nightly release asset
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view nightly >/dev/null 2>&1 || \
+            gh release create nightly --target "$GITHUB_SHA" \
+              --title "Nightly build" \
+              --notes "Dylib build tự động từ main. Chỉ tải dylib; tự ký lại trước khi cài lên thiết bị."
+          gh release upload nightly dist/BlockmanMenu.dylib dist/BlockmanMenu.dylib.sha256 --clobber
