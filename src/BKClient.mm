@@ -3,7 +3,6 @@
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
-#import <mach/mach.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/machine.h>
@@ -210,6 +209,7 @@ constexpr uintptr_t kMainPlayerVtableRVA = 0x1cf73a8;
 
 constexpr size_t kPlayerControlEntityOffset = 72;
 constexpr size_t kBlockmanMainPlayerOffset = 128;
+constexpr size_t kBlockmanMainPlayerMirrorOffset = 440;
 constexpr size_t kPlayerControlInMainPlayerOffset = 3120;
 constexpr size_t kEntityMotionXOffset = 1384;
 constexpr size_t kEntityMotionYOffset = 1388;
@@ -262,6 +262,7 @@ uintptr_t g_frameworkBase = 0;
 TryMoveFn g_tryMoveDirect = nullptr;
 PlayerControlJumpFn g_pcJumpDirect = nullptr;
 void *g_fbShadowVtable = nullptr;
+void *g_fbPatchedMain = nullptr;
 float g_fbLastVy = 0.0f;
 std::atomic<bool> g_fbPollStarted{false};
 
@@ -307,30 +308,6 @@ bool bk_hook(void *target, void *replacement, Fn *originalOut) {
   }
   *originalOut = reinterpret_cast<Fn>(origin);
   return true;
-}
-
-// A canary on our own dylib page distinguishes "no permission to write code"
-// from a relocation/trampoline problem on the game framework.
-__attribute__((noinline)) int bk_canary(int value) {
-  volatile int a = value;
-  volatile int b = a * 3;
-  volatile int c = b + 7;
-  volatile int d = c ^ 0x55;
-  volatile int e = d - a;
-  volatile int f = e + b;
-  volatile int g = f ^ c;
-  volatile int h = g + d;
-  return h;
-}
-
-__attribute__((noinline)) int bk_canary_replacement(int value) {
-  asm volatile("" : "+r"(value));
-  return value ^ 0x7ff;
-}
-
-__attribute__((noinline)) int bk_call_canary(int (*fn)(int), int value) {
-  asm volatile("" : "+r"(fn));
-  return fn(value);
 }
 
 void bk_boostJumpForEntity(void *entity) {
@@ -476,11 +453,23 @@ void bk_fallbackPoll(void) {
   if (!blockman) return;
   void *mainPlayer = *reinterpret_cast<void **>(
       reinterpret_cast<uint8_t *>(blockman) + kBlockmanMainPlayerOffset);
-  if (!mainPlayer) return;
+  void *mainPlayerMirror = *reinterpret_cast<void **>(
+      reinterpret_cast<uint8_t *>(blockman) +
+      kBlockmanMainPlayerMirrorOffset);
+  if (!mainPlayer || mainPlayer != mainPlayerMirror) {
+    g_fbPatchedMain = nullptr;
+    return;
+  }
+  // Do not dereference an already-patched player again. This avoids a stale
+  // pointer read after the match ends while Blockman still holds the field.
+  if (mainPlayer == g_fbPatchedMain) return;
   g_mainEntity.store(mainPlayer, std::memory_order_relaxed);
 
   void *currentVptr = *reinterpret_cast<void **>(mainPlayer);
-  if (g_fbShadowVtable && currentVptr == g_fbShadowVtable) return;
+  if (g_fbShadowVtable && currentVptr == g_fbShadowVtable) {
+    g_fbPatchedMain = mainPlayer;
+    return;
+  }
   const uintptr_t expectedVptr = g_frameworkBase + kMainPlayerVtableRVA;
   if (reinterpret_cast<uintptr_t>(currentVptr) != expectedVptr) return;
 
@@ -500,6 +489,7 @@ void bk_fallbackPoll(void) {
       reinterpret_cast<uintptr_t>(&bk_fallbackTryMove);
 
   g_fbShadowVtable = shadow;
+  g_fbPatchedMain = mainPlayer;
   g_fbLastVy = 0.0f;
   __atomic_store_n(reinterpret_cast<uintptr_t *>(mainPlayer),
                    reinterpret_cast<uintptr_t>(shadow), __ATOMIC_RELEASE);
@@ -606,36 +596,17 @@ void bk_setMessage(const char *text) {
   std::snprintf(bk::gStatusMessage, sizeof(bk::gStatusMessage), "%s", text);
 }
 
-int bk_probeCodeWrite(uintptr_t address) {
-  vm_size_t pageSize = 0;
-  if (host_page_size(mach_host_self(), &pageSize) != KERN_SUCCESS ||
-      pageSize == 0) {
-    pageSize = 4096;
-  }
-  const vm_address_t page = static_cast<vm_address_t>(
-      address & ~(static_cast<uintptr_t>(pageSize) - 1));
-  kern_return_t kr = vm_protect(mach_task_self(), page, pageSize, false,
-                                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
-  if (kr == KERN_SUCCESS) {
-    vm_protect(mach_task_self(), page, pageSize, false,
-               VM_PROT_READ | VM_PROT_EXECUTE);
-  }
-  return static_cast<int>(kr);
-}
-
-void bk_setDiagnostics(const char *stage, int hookOk, int probeKr,
-                       int canaryRc, int canaryCallOk) {
+void bk_setDiagnostics(const char *stage, int hookOk, const char *detail) {
   NSString *osVersion =
       [[NSProcessInfo processInfo] operatingSystemVersionString];
   const char *os = osVersion ? osVersion.UTF8String : "?";
-  const char *reason = probeKr >= 0 ? mach_error_string(probeKr) : "?";
   std::snprintf(
       bk::gDiagnostics, sizeof(bk::gDiagnostics),
       "Kết quả: %d/6 hook · %s\n"
       "iOS: %s\n"
-      "vm_protect RW|COPY: %d (%s)\n"
-      "Dobby self-test: return=%d · hook_ok=%d",
-      hookOk, stage, os, probeKr, reason, canaryRc, canaryCallOk);
+      "Framework: BlockModsGameNewKit 3.34.1\n"
+      "Ghi chú: %s",
+      hookOk, stage, os, detail ? detail : "?");
 }
 
 }  // namespace
@@ -646,14 +617,16 @@ extern "C" void BKClientInstall(void) {
   const uintptr_t base = bk_findNewKitImage();
   if (!base) {
     bk_setMessage("Không tìm thấy BlockModsGameNewKit");
-    bk_setDiagnostics("không tìm thấy framework", 0, -1, -1, 0);
+    bk_setDiagnostics("không tìm thấy framework", 0,
+                      "BlockModsGameNewKit chưa được nạp");
     NSLog(@"[BlockmanMenu] BlockModsGameNewKit is not loaded");
     return;
   }
 
   if (!bk_uuidMatches(base)) {
     bk_setMessage("Chưa hỗ trợ bản game này (cần 3.34.1)");
-    bk_setDiagnostics("sai UUID framework", 0, -1, -1, 0);
+    bk_setDiagnostics("sai UUID framework", 0,
+                      "Cần đúng Blockman GO 3.34.1 (2612.11.1)");
     NSLog(@"[BlockmanMenu] BlockModsGameNewKit build mismatch; hooks skipped");
     return;
   }
@@ -667,18 +640,6 @@ extern "C" void BKClientInstall(void) {
   g_frameworkBase = base;
   g_tryMoveDirect = reinterpret_cast<TryMoveFn>(base + kTryMoveRVA);
   g_pcJumpDirect = reinterpret_cast<PlayerControlJumpFn>(base + kPlayerJumpRVA);
-
-  const int probeKr = bk_probeCodeWrite(base + kPlayerTickRVA);
-  void *canaryOrigin = nullptr;
-  const int canaryRc =
-      DobbyHook(reinterpret_cast<void *>(&bk_canary),
-                reinterpret_cast<void *>(&bk_canary_replacement),
-                &canaryOrigin);
-  const int canaryCallOk =
-      canaryRc == 0 &&
-              bk_call_canary(&bk_canary, 0x1234) == (0x1234 ^ 0x7ff)
-          ? 1
-          : 0;
 
   int ok = 0;
   const char *firstMissing = nullptr;
@@ -738,8 +699,14 @@ extern "C" void BKClientInstall(void) {
   } else {
     bk_setMessage("Không hook được engine game");
   }
-  bk_setDiagnostics(ready ? "sẵn sàng" : "chế độ dự phòng", ok, probeKr,
-                    canaryRc, canaryCallOk);
+  if (ready) {
+    bk_setDiagnostics("sẵn sàng", ok, "Dobby hook đã hoạt động");
+  } else {
+    char detail[128];
+    std::snprintf(detail, sizeof(detail), "DobbyHook thất bại: %s",
+                  firstMissing ? firstMissing : "không rõ hàm");
+    bk_setDiagnostics("chế độ dự phòng", ok, detail);
+  }
 
   NSLog(@"[BlockmanMenu] hooks %d/%d, core=%@, message=%s", ok, kHookTotal,
         ready ? @"ready" : @"blocked", bk::gStatusMessage);
