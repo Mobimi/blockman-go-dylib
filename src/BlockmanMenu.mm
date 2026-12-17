@@ -6,11 +6,13 @@
 
 __attribute__((constructor)) static void BKMenuEntry(void) {
   @autoreleasepool {
-    // Do not touch UI or hook from the dyld constructor: wait for the main run
-    // loop so every static initializer (including Dobby's) has completed.
+    // Hook early, matching the timing that already loaded cleanly in the
+    // original build; Dobby's static initializers are simple zero-fills.
+    BKClientInstall();
+
+    // Do not touch UI from the dyld constructor.
     dispatch_async(dispatch_get_main_queue(), ^{
       @autoreleasepool {
-        BKClientInstall();
         [BKOverlayManager install];
       }
     });

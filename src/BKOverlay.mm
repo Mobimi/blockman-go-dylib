@@ -1245,6 +1245,12 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
     return;
   }
   bk::SetFlag(feature, sender.on);
+  if (sender.on && !bk::gStatus.coreReady.load(std::memory_order_relaxed) &&
+      (feature == bk::Feature::InfiniteJump || feature == bk::Feature::Speed ||
+       feature == bk::Feature::HighJump ||
+       feature == bk::Feature::AutoSprint || feature == bk::Feature::Reach)) {
+    BKEnsureFallbackPolling();
+  }
   [self bk_updateFpsLink];
   [self bk_syncControlsFromState];
   [self bk_hapticLight];

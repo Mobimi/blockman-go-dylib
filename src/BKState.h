@@ -73,3 +73,4 @@ void ResetValueDefaults();
 }  // namespace bk
 
 extern "C" void BKClientInstall(void);
+extern "C" void BKEnsureFallbackPolling(void);

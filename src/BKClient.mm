@@ -689,7 +689,6 @@ extern "C" void BKClientInstall(void) {
   bk::gStatus.coreReady.store(ready, std::memory_order_relaxed);
   if (!ready) {
     bk::gStatus.fallbackMode.store(true, std::memory_order_relaxed);
-    bk_startFallbackPolling();
   }
   if (ready) {
     bk_setMessage("Sẵn sàng");
@@ -710,4 +709,15 @@ extern "C" void BKClientInstall(void) {
 
   NSLog(@"[BlockmanMenu] hooks %d/%d, core=%@, message=%s", ok, kHookTotal,
         ready ? @"ready" : @"blocked", bk::gStatusMessage);
+}
+
+extern "C" void BKEnsureFallbackPolling(void) {
+  if (!bk::gStatus.fallbackMode.load(std::memory_order_relaxed)) return;
+  if (![NSThread isMainThread]) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+      BKEnsureFallbackPolling();
+    });
+    return;
+  }
+  bk_startFallbackPolling();
 }
