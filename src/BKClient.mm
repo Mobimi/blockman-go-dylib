@@ -199,6 +199,7 @@ namespace {
 // Blockman GO 3.34.1, BlockModsGameNewKit.framework (arm64).
 constexpr uintptr_t kPlayerTickRVA = 0x15d46c;
 constexpr uintptr_t kPlayerJumpRVA = 0x15f024;
+constexpr uintptr_t kMainPlayerJumpRVA = 0x157cf0;
 constexpr uintptr_t kTryMoveRVA = 0x12f5b0;
 constexpr uintptr_t kDoHurtRVA = 0x90a1f4;
 constexpr uintptr_t kFovModifierRVA = 0xcbbf0;
@@ -484,7 +485,7 @@ void bk_fallbackPoll(void) {
   if (reinterpret_cast<uintptr_t>(currentVptr) != expectedVptr) return;
 
   const auto *entries = reinterpret_cast<const uintptr_t *>(currentVptr);
-  if (entries[kJumpVtableSlot] != g_frameworkBase + kPlayerJumpRVA) return;
+  if (entries[kJumpVtableSlot] != g_frameworkBase + kMainPlayerJumpRVA) return;
   if (entries[kTryMoveVtableSlot] != g_frameworkBase + kTryMoveRVA) return;
 
   auto *block = static_cast<uintptr_t *>(std::malloc(kMainPlayerVtableBytes));

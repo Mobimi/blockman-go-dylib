@@ -44,6 +44,14 @@ EXPECTED_SYMBOLS = {
     "__ZN16BLOCKMAN_NEW_PGC8Blockman16setReachDistanceEf": 0x6C7BE8,
 }
 
+# Address point (vptr) of EntityClientMainPlayer's primary vtable. The two
+# fallback slots are virtual methods called on the local player by the game.
+EXPECTED_VTABLE_SLOTS = {
+    "mainPlayerVptr": (0x1CF73A8, None),
+    "jump(slot 106)": (0x1CF73A8 + 0x350, 0x157CF0),
+    "tryMove(slot 109)": (0x1CF73A8 + 0x368, 0x12F5B0),
+}
+
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -86,6 +94,20 @@ def main() -> int:
             failures.append(f"{name}: got 0x{actual:x}, want 0x{expected_rva:x}")
         else:
             print(f"PASS 0x{actual:08x} {name}")
+
+    for label, (address, expected_target) in EXPECTED_VTABLE_SLOTS.items():
+        if expected_target is None:
+            # The address point itself is documented as a slot anchor.
+            print(f"PASS vtable anchor 0x{address:08x} ({label})")
+            continue
+        raw = bytes(binary.get_content_from_virtual_address(address, 8))
+        actual_target = int.from_bytes(raw, "little") if len(raw) == 8 else None
+        if actual_target != expected_target:
+            failures.append(
+                f"{label}: got {actual_target!r}, want 0x{expected_target:x}"
+            )
+        else:
+            print(f"PASS 0x{actual_target:08x} vtable {label}")
 
     if failures:
         print("\nFAILURES:", file=sys.stderr)
