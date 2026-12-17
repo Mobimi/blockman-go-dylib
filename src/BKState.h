@@ -61,6 +61,7 @@ void SetNumber(Value value, float number);
 float DefaultNumber(Value value);
 bool FeatureNeedsHooks(Feature feature);
 const char *StatusMessage();
+const char *Diagnostics();
 
 void DisableGameplayFeatures();
 void ResetValueDefaults();

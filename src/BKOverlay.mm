@@ -710,6 +710,9 @@ static void BKSliderRange(bk::Value value, float *minimum, float *maximum) {
   [page addArrangedSubview:
             [self bk_infoCardWithTitle:@"Tương thích"
                                   text:@"Blockman GO 3.34.1 (2612.11.1)\nBlockModsGameNewKit · arm64"]];
+  [page addArrangedSubview:
+            [self bk_infoCardWithTitle:@"Chẩn đoán hook"
+                                  text:[NSString stringWithUTF8String:bk::Diagnostics()]]];
   return page;
 }
 

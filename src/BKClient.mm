@@ -2,7 +2,9 @@
 
 #import <Foundation/Foundation.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Security/Security.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <mach/machine.h>
@@ -20,6 +22,7 @@ namespace bk {
 Settings gSettings;
 RuntimeStatus gStatus;
 char gStatusMessage[160] = "Chưa khởi tạo";
+char gDiagnostics[512] = "Chưa có chẩn đoán";
 
 bool Flag(Feature feature) {
   switch (feature) {
@@ -152,6 +155,8 @@ bool FeatureNeedsHooks(Feature feature) {
 }
 
 const char *StatusMessage() { return gStatusMessage; }
+
+const char *Diagnostics() { return gDiagnostics; }
 
 void DisableGameplayFeatures() {
   for (int i = 0; i < static_cast<int>(Feature::Haptics); ++i) {
@@ -441,6 +446,56 @@ void bk_setMessage(const char *text) {
   std::snprintf(bk::gStatusMessage, sizeof(bk::gStatusMessage), "%s", text);
 }
 
+int bk_hasEntitlement(NSString *name) {
+  SecTaskRef task = SecTaskCreateFromSelf(kCFAllocatorDefault);
+  if (!task) return -1;
+  CFTypeRef value = SecTaskCopyValueForEntitlement(
+      task, (__bridge CFStringRef)name, nullptr);
+  int result = -1;
+  if (value) {
+    if (CFGetTypeID(value) == CFBooleanGetTypeID()) {
+      result = CFBooleanGetValue(static_cast<CFBooleanRef>(value)) ? 1 : 0;
+    } else {
+      result = 0;
+    }
+    CFRelease(value);
+  }
+  CFRelease(task);
+  return result;
+}
+
+int bk_probeCodeWrite(uintptr_t address) {
+  vm_size_t pageSize = 0;
+  if (host_page_size(mach_host_self(), &pageSize) != KERN_SUCCESS ||
+      pageSize == 0) {
+    pageSize = 4096;
+  }
+  const vm_address_t page = static_cast<vm_address_t>(
+      address & ~(static_cast<uintptr_t>(pageSize) - 1));
+  kern_return_t kr = vm_protect(mach_task_self(), page, pageSize, false,
+                                VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY);
+  if (kr == KERN_SUCCESS) {
+    vm_protect(mach_task_self(), page, pageSize, false,
+               VM_PROT_READ | VM_PROT_EXECUTE);
+  }
+  return static_cast<int>(kr);
+}
+
+void bk_setDiagnostics(const char *stage, int hookOk, int probeKr,
+                       int getTaskAllow, int dynamicCodesigning) {
+  NSString *osVersion =
+      [[NSProcessInfo processInfo] operatingSystemVersionString];
+  const char *os = osVersion ? osVersion.UTF8String : "?";
+  const char *reason = probeKr >= 0 ? mach_error_string(probeKr) : "?";
+  std::snprintf(
+      bk::gDiagnostics, sizeof(bk::gDiagnostics),
+      "Kết quả: %d/6 hook · %s\n"
+      "iOS: %s\n"
+      "vm_protect RW|COPY: %d (%s)\n"
+      "get-task-allow: %d · dynamic-codesigning: %d",
+      hookOk, stage, os, probeKr, reason, getTaskAllow, dynamicCodesigning);
+}
+
 }  // namespace
 
 extern "C" void BKClientInstall(void) {
@@ -449,12 +504,14 @@ extern "C" void BKClientInstall(void) {
   const uintptr_t base = bk_findNewKitImage();
   if (!base) {
     bk_setMessage("Không tìm thấy BlockModsGameNewKit");
+    bk_setDiagnostics("không tìm thấy framework", 0, -1, -1, -1);
     NSLog(@"[BlockmanMenu] BlockModsGameNewKit is not loaded");
     return;
   }
 
   if (!bk_uuidMatches(base)) {
     bk_setMessage("Chưa hỗ trợ bản game này (cần 3.34.1)");
+    bk_setDiagnostics("sai UUID framework", 0, -1, -1, -1);
     NSLog(@"[BlockmanMenu] BlockModsGameNewKit build mismatch; hooks skipped");
     return;
   }
@@ -465,6 +522,11 @@ extern "C" void BKClientInstall(void) {
       reinterpret_cast<BlockmanInstanceFn>(base + kBlockmanInstanceRVA);
   g_setReachDistance =
       reinterpret_cast<SetReachFn>(base + kSetReachRVA);
+
+  const int probeKr = bk_probeCodeWrite(base + kPlayerTickRVA);
+  const int getTaskAllow = bk_hasEntitlement(@"get-task-allow");
+  const int dynamicCodesigning =
+      bk_hasEntitlement(@"dynamic-codesigning");
 
   int ok = 0;
   const char *firstMissing = nullptr;
@@ -520,6 +582,8 @@ extern "C" void BKClientInstall(void) {
   } else {
     bk_setMessage("Không hook được engine game");
   }
+  bk_setDiagnostics(ready ? "sẵn sàng" : firstMissing ? "hook thất bại" : "hook thất bại",
+                    ok, probeKr, getTaskAllow, dynamicCodesigning);
 
   NSLog(@"[BlockmanMenu] hooks %d/%d, core=%@, message=%s", ok, kHookTotal,
         ready ? @"ready" : @"blocked", bk::gStatusMessage);
